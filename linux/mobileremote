@@ -11,7 +11,7 @@
 #   mobileremote uninstall  remove Mobile Remote from this computer
 set -euo pipefail
 
-VERSION="0.5"
+VERSION="0.6"
 DIR="$HOME/.config/mobileremote"
 CONF="$DIR/wayvnc.conf"
 UNIT="$HOME/.config/systemd/user/mobileremote.service"
