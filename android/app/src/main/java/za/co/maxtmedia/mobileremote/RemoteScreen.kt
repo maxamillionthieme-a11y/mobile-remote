@@ -171,19 +171,20 @@ fun RemoteScreen(
 @Composable
 private fun StatusChip(session: Session) {
     val ok = session.status is Status.Connected
-    Row(
-        Modifier.clip(RoundedCornerShape(12.dp)).background(Color(0xCC1C1D1F)).padding(horizontal = 10.dp, vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
+    // A fixed square: FPS on top, KB/s underneath. Its size never changes with the numbers.
+    Column(
+        Modifier.size(58.dp).clip(RoundedCornerShape(14.dp)).background(Color(0xCC1C1D1F)),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
     ) {
-        Box(Modifier.size(7.dp).clip(CircleShape).background(if (ok) Color(0xFF3DD68C) else C.accent))
-        Spacer(Modifier.width(6.dp))
-        Text(
-            if (ok) "${session.fps.toString().padStart(2)} fps · ${session.kbps.toString().padStart(5)} KB/s" else "…",
-            color = C.dim, fontSize = 11.sp, fontFamily = FontFamily.Monospace,
-            maxLines = 1, softWrap = false,
-            // Fixed width and height so changing numbers never resize the chip or push the toolbar.
-            modifier = Modifier.widthIn(min = 128.dp),
-        )
+        Box(Modifier.size(6.dp).clip(CircleShape).background(if (ok) Color(0xFF3DD68C) else C.accent))
+        Spacer(Modifier.height(3.dp))
+        Text(if (ok) "${session.fps}" else "…", color = C.text, fontSize = 16.sp,
+            fontFamily = FontFamily.Monospace, maxLines = 1, softWrap = false)
+        Text("fps", color = C.dim, fontSize = 9.sp, fontFamily = FontFamily.Monospace)
+        Spacer(Modifier.height(2.dp))
+        Text(if (ok) "${session.kbps} KB/s" else "", color = C.dim, fontSize = 9.sp,
+            fontFamily = FontFamily.Monospace, maxLines = 1, softWrap = false)
     }
 }
 
