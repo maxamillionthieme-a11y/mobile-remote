@@ -116,14 +116,15 @@ fun RemoteScreen(
         Box(Modifier.weight(1f).fillMaxWidth()) {
             AndroidView(factory = { remote }, modifier = Modifier.fillMaxSize())
 
+            // FPS readout has its own corner, so changing numbers can never move the toolbar.
+            if (barOpen) Box(Modifier.align(Alignment.TopStart).padding(8.dp)) { StatusChip(session) }
+
             // Top bar
             Row(
                 Modifier.align(Alignment.TopEnd).padding(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 if (barOpen) {
-                    StatusChip(session)
-                    Spacer(Modifier.width(8.dp))
                     Row(
                         Modifier.clip(RoundedCornerShape(16.dp)).background(Color(0xCC1C1D1F))
                             .border(1.dp, C.line, RoundedCornerShape(16.dp))
@@ -177,8 +178,11 @@ private fun StatusChip(session: Session) {
         Box(Modifier.size(7.dp).clip(CircleShape).background(if (ok) Color(0xFF3DD68C) else C.accent))
         Spacer(Modifier.width(6.dp))
         Text(
-            if (ok) "${session.fps} fps · ${session.kbps} KB/s" else "…",
+            if (ok) "${session.fps.toString().padStart(2)} fps · ${session.kbps.toString().padStart(5)} KB/s" else "…",
             color = C.dim, fontSize = 11.sp, fontFamily = FontFamily.Monospace,
+            maxLines = 1, softWrap = false,
+            // Fixed width and height so changing numbers never resize the chip or push the toolbar.
+            modifier = Modifier.widthIn(min = 128.dp),
         )
     }
 }
