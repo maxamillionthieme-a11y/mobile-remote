@@ -14,6 +14,11 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.offset
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -116,8 +121,8 @@ fun RemoteScreen(
         Box(Modifier.weight(1f).fillMaxWidth()) {
             AndroidView(factory = { remote }, modifier = Modifier.fillMaxSize())
 
-            // FPS readout has its own corner, so changing numbers can never move the toolbar.
-            if (barOpen) Box(Modifier.align(Alignment.TopStart).padding(8.dp)) { StatusChip(session) }
+            // Scroll bar on the right edge: drag it to scroll the PC.
+            ScrollBar(session, Modifier.align(Alignment.CenterEnd))
 
             // Top bar
             Row(
@@ -169,22 +174,44 @@ fun RemoteScreen(
 }
 
 @Composable
-private fun StatusChip(session: Session) {
-    val ok = session.status is Status.Connected
-    // A fixed square: FPS on top, KB/s underneath. Its size never changes with the numbers.
-    Column(
-        Modifier.size(58.dp).clip(RoundedCornerShape(14.dp)).background(Color(0xCC1C1D1F)),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
+private fun ScrollBar(session: Session, modifier: Modifier = Modifier) {
+    val density = LocalDensity.current
+    val trackH = 240.dp
+    val thumbH = 64.dp
+    val range = with(density) { (trackH - thumbH).toPx() }
+    var thumb by remember { mutableStateOf(range / 2) }   // px from the top of the track
+    var dragging by remember { mutableStateOf(false) }
+    var acc by remember { mutableStateOf(0f) }
+    val step = with(density) { 14.dp.toPx() }
+    Box(
+        modifier
+            .padding(end = 4.dp)
+            .width(40.dp).height(trackH)
+            .pointerInput(Unit) {
+                detectVerticalDragGestures(
+                    onDragStart = { dragging = true },
+                    onDragEnd = { dragging = false; thumb = range / 2; acc = 0f },
+                    onDragCancel = { dragging = false; thumb = range / 2; acc = 0f },
+                ) { change, dy ->
+                    change.consume()
+                    thumb = (thumb + dy).coerceIn(0f, range)
+                    acc += dy
+                    val n = (acc / step).toInt()
+                    if (n != 0) { session.scroll(n); acc -= n * step }
+                }
+            },
+        contentAlignment = Alignment.Center,
     ) {
-        Box(Modifier.size(6.dp).clip(CircleShape).background(if (ok) Color(0xFF3DD68C) else C.accent))
-        Spacer(Modifier.height(3.dp))
-        Text(if (ok) "${session.fps}" else "…", color = C.text, fontSize = 16.sp,
-            fontFamily = FontFamily.Monospace, maxLines = 1, softWrap = false)
-        Text("fps", color = C.dim, fontSize = 9.sp, fontFamily = FontFamily.Monospace)
-        Spacer(Modifier.height(2.dp))
-        Text(if (ok) "${session.kbps} KB/s" else "", color = C.dim, fontSize = 9.sp,
-            fontFamily = FontFamily.Monospace, maxLines = 1, softWrap = false)
+        // Track
+        Box(Modifier.fillMaxHeight().width(6.dp).clip(RoundedCornerShape(3.dp)).background(Color(0x661C1D1F)))
+        // Thumb
+        Box(
+            Modifier.align(Alignment.TopCenter)
+                .offset { IntOffset(0, thumb.toInt()) }
+                .width(if (dragging) 12.dp else 8.dp).height(thumbH)
+                .clip(RoundedCornerShape(6.dp))
+                .background(if (dragging) C.accent else Color(0xCCB0B2B8)),
+        )
     }
 }
 
