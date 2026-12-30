@@ -1,0 +1,398 @@
+/// Mobile Remote's video helper: sends this screen to the phone as H.264 (see PROTOCOL.md).
+///
+/// Build: blood build --opt 1 -o mobileremote-video
+/// (level 1 because Clang 23.1.5 has a known bug at levels 2 and 3; nothing here needs more speed)
+///
+/// One thread and one list of sockets to watch. Phones that haven't logged in yet are `Caller`s;
+/// the one that is watching is the `Viewer`, and it owns the running recorder.
+namespace mrvideo
+
+priv const LISTENER: u64 = 1 << 40
+priv const SECOND: u64 = 1_000_000_000
+/// How long a caller may take to log in, and a viewer may take nothing at all, before we hang up.
+priv const PATIENCE: u64 = 5 * SECOND
+/// The phone gives up after 5 seconds without an answer, so give up on the recorder first.
+priv const RECORDER_START: u64 = 4 * SECOND
+priv const MAX_CALLERS: u64 = 4
+
+priv const OK: u8 = 0
+priv const WRONG_PASSWORD: u8 = 1
+priv const NO_RECORDING: u8 = 2
+priv const BUSY: u8 = 3
+
+/// Bytes the kernel may hold that aren't on their way yet. Small, so a slow network makes the recorder
+/// skip frames instead of us sending old ones. Linux: level 6 (TCP), option 25 (TCP_NOTSENT_LOWAT).
+priv const UNSENT_LIMIT: i32 = 16 * 1024
+
+priv struct Caller {
+    greeting: Vec<u8>
+    login: std.bytes.Bytes
+    deadline: u64
+}
+
+priv struct Viewer {
+    fd: i32
+    recorder: std.sys.IoChild
+    /// Recorded but not yet sent; `sent` bytes of it are gone.
+    out: std.bytes.Bytes
+    sent: u64
+    /// False until the recorder has given us something and the phone has been told OK.
+    playing: bool
+    deadline: u64
+}
+
+/// What one try at a socket did.
+@derive(Copy)
+priv enum Step {
+    Moved { n: u64 }
+    Wait
+    Gone
+}
+
+priv fn step_of(e: std.sys.IoError) -> Step {
+    if e.kind is .WouldBlock { .Wait } else { .Gone }
+}
+
+priv fn log(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("mobileremote-video: $text")
+}
+
+priv fn read_some(fd: i32, mut into: std.bytes.Bytes, most: u64) -> Step needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let got: Step = try {
+        let n = std.sys.Net.recv_upto(f, mut into, most)?
+        if n == 0 { .Gone } else { .Moved(n) }
+    } catch { e => step_of(e) }
+    let _ = std.os.into_raw(move f)
+    got
+}
+
+priv fn write_some(fd: i32, from: std.bytes.Bytes, at: u64) -> Step needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let put: Step = try { .Moved(std.sys.Net.send_from(f, from, at)?) } catch { e => step_of(e) }
+    let _ = std.os.into_raw(move f)
+    put
+}
+
+priv fn hang_up(mut poll: std.sys.Poller, fd: i32) needs { std.sys.Net, std.sys.Poll } {
+    std.sys.Poll.deregister(mut poll, fd) ?? ()
+    std.sys.Net.close_quiet(std.os.from_raw(fd))
+}
+
+/// Sends the one-byte answer. It always fits: hardly anything has been sent on this socket before.
+priv fn answer(fd: i32, code: u8) needs { std.sys.Net } {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(code)
+    let _ = write_some(fd, b, 0)
+}
+
+/// The caller's address, when it is a Tailscale one.
+priv fn tailscale_peer(fd: i32) -> Option<str> needs { std.os.Libc } {
+    try {
+        let peer = std.os.SockAddrIn { len: 0, family: 0, port: 0, addr: 0, zero: [0; 120] }
+        let len = std.os.SockLen { len: 128 }
+        let _ = std.os.Libc.getpeername(fd, mut peer, mut len)?
+        match std.os.sockaddr_decode(peer, len.len)?.ip() {
+            .V4(ip) => if is_tailscale(ip) { .Some(ip.text()) } else { .None },
+            .V6(_) => .None,
+        }
+    } catch {
+        std.os.Errno { .. } => .None,
+    }
+}
+
+priv fn limit_unsent(fd: i32) needs { std.os.Libc } {
+    let f = std.os.from_raw(fd)
+    std.os.set_option(f, 6, 25, UNSENT_LIMIT) ?? ()
+    let _ = std.os.into_raw(move f)
+}
+
+/// Lets in whoever is waiting at the door, and greets them.
+priv fn accept_all(listener: std.os.Fd, mut poll: std.sys.Poller, mut callers: Map<i32, Caller>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    loop {
+        let next: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(listener)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(accepted) = next else { return }
+        let fd = std.os.into_raw(move accepted)
+        let welcome = callers.len() < MAX_CALLERS && tailscale_peer(fd).is_some()
+        let greeting = if welcome { hello(std.sys.Random.bytes(16) ?? []) } else { [] }
+        if greeting.len() != HELLO_LEN {
+            std.sys.Net.close_quiet(std.os.from_raw(fd))
+            continue
+        }
+        limit_unsent(fd)
+        let out = std.bytes.Bytes.new()
+        out.push_bytes(greeting)
+        let _ = write_some(fd, out, 0)
+        let watched = try {
+            std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: fd.to_u64() }, std.sys.Interest.of(.Readable))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if watched {
+            callers.insert(fd, Caller { greeting, login: std.bytes.Bytes.new(), deadline: std.sys.Clock.now() + PATIENCE })
+        } else {
+            std.sys.Net.close_quiet(std.os.from_raw(fd))
+        }
+    }
+}
+
+priv fn start_recorder(w: Want) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("gpu-screen-recorder")
+    for a in recorder_args(w) {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true })?
+}
+
+/// Asks the recorder to stop, and makes it if it won't.
+priv fn stop_recorder(move r: std.sys.IoChild) needs { std.sys.Process } {
+    std.sys.Process.kill(r.pid().to_u64(), std.os.SIGINT) ?? ()
+    let _ = r.wait_within(SECOND) ?? .None
+    r.abort()
+}
+
+priv fn end_viewer(move v: Viewer, mut poll: std.sys.Poller, why: str) needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio } {
+    let Viewer { fd, recorder, .. } = move v
+    hang_up(mut poll, fd)
+    stop_recorder(move recorder)
+    log("video stopped: $why")
+}
+
+/// Reads more of a login. Once it is whole, answers it; a good one becomes the viewer, if there is none.
+priv fn on_caller(fd: i32, move c: Caller, mut poll: std.sys.Poller, mut callers: Map<i32, Caller>, move viewer: Option<Viewer>, conf_path: str) -> Option<Viewer> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    match read_some(fd, mut c.login, LOGIN_LEN - c.login.len()) {
+        .Gone => {
+            hang_up(mut poll, fd)
+            return move viewer
+        },
+        _ => {},
+    }
+    if c.login.len() < LOGIN_LEN {
+        callers.insert(fd, move c)
+        return move viewer
+    }
+    // Read every time, so a new password counts at once.
+    let password = setting(read_conf(conf_path), "password")
+    if !proves(c.login.view_of(), c.greeting, password) {
+        log("wrong password from ${tailscale_peer(fd) ?? "a caller"}")
+        refuse(fd, WRONG_PASSWORD, mut poll)
+        return move viewer
+    }
+    match move viewer {
+        .Some(v) => {
+            log("turned a second phone away")
+            refuse(fd, BUSY, mut poll)
+            .Some(move v)
+        },
+        .None => start_viewer(fd, want_of(c.login.view_of()), mut poll),
+    }
+}
+
+priv fn refuse(fd: i32, code: u8, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    answer(fd, code)
+    hang_up(mut poll, fd)
+}
+
+priv fn start_viewer(fd: i32, w: Want, mut poll: std.sys.Poller) -> Option<Viewer> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    try {
+        let recorder = start_recorder(w)?
+        log("${tailscale_peer(fd) ?? "a phone"} is watching: ${w.width}x${w.height}, ${w.fps} fps, up to ${w.kbps} kbit/s")
+        .Some(Viewer { fd, recorder, out: std.bytes.Bytes.new(), sent: 0, playing: false, deadline: std.sys.Clock.now() + RECORDER_START })
+    } catch {
+        e => {
+            log("can't start gpu-screen-recorder: ${e.kind.message()}")
+            refuse(fd, NO_RECORDING, mut poll)
+            .None
+        },
+    }
+}
+
+/// Sends what is waiting until it's all gone or the network is full. Says why, if the phone is gone.
+priv fn flush(mut v: Viewer, mut poll: std.sys.Poller) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let full = false
+    while v.sent < v.out.len() && !full {
+        match write_some(v.fd, v.out, v.sent) {
+            .Moved(n) => {
+                v.sent += n
+                v.deadline = std.sys.Clock.now() + PATIENCE
+            },
+            .Wait => { full = true },
+            .Gone => return .Some("the phone left"),
+        }
+    }
+    if !full {
+        v.out.clear()
+        v.sent = 0
+    }
+    let interest = if full { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+    try {
+        std.sys.Poll.modify(mut poll, v.fd, std.sys.Token { raw: v.fd.to_u64() }, interest)?
+        .None
+    } catch {
+        std.sys.IoError { .. } => .Some("the phone left"),
+    }
+}
+
+/// Passes on the recorder's next piece, waiting a moment for it. Says why, if this is the end.
+priv fn pump(mut v: Viewer, mut poll: std.sys.Poller) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !v.playing {
+        v.out.push_byte(OK)
+    }
+    let got: Option<u64> = try {
+        .Some(v.recorder.read_stdout_within(mut v.out, SECOND / 50)?)
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .TimedOut { .None } else { .Some(0) },
+    }
+    if got is .Some(n) && n > 0 {
+        v.playing = true
+        return flush(mut v, mut poll)
+    }
+    v.out.clear()
+    let late = !v.playing && std.sys.Clock.now() > v.deadline
+    if got.is_none() && !late {
+        return .None
+    }
+    if !v.playing {
+        answer(v.fd, NO_RECORDING)
+    }
+    .Some("the recorder gave no video")
+}
+
+priv fn serve(listener: std.os.Fd, conf_path: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poll = std.sys.Poll.open()?
+    std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    let callers: Map<i32, Caller> = Map.new()
+    let viewer: Option<Viewer> = .None
+    let ready: Vec<std.sys.PollEvent> = []
+    loop {
+        // With a viewer who has everything, the waiting is done on the recorder, in `pump`.
+        let hungry = if viewer is .Some(v) { v.out.is_empty() } else { false }
+        let nap: Option<u64> = if hungry { .Some(0) } else if viewer.is_some() || callers.len() > 0 { .Some(SECOND / 4) } else { .None }
+        let broken: Option<std.sys.IoError> = try {
+            let _ = std.sys.Poll.wait(mut poll, mut ready, nap)?
+            .None
+        } catch { e => .Some(e) }
+        if broken is .Some(e) {
+            match move viewer {
+                .Some(v) => end_viewer(move v, mut poll, "can't watch the sockets"),
+                .None => {},
+            }
+            fail e
+        }
+
+        let ended: Option<str> = .None
+        for e in ready {
+            if e.token.raw == LISTENER {
+                accept_all(listener, mut poll, mut callers)
+                continue
+            }
+            let fd = e.token.raw.to_i32()
+            if callers.remove(fd) is .Some(c) {
+                viewer = on_caller(fd, move c, mut poll, mut callers, move viewer, conf_path)
+            } else if viewer is .Some(v) && v.fd == fd {
+                // The phone has nothing more to say, so anything to read means it hung up.
+                let ignored = std.bytes.Bytes.new()
+                if e.error || e.hangup || e.readable && read_some(fd, mut ignored, 4096) is .Gone {
+                    ended = .Some("the phone left")
+                }
+            }
+        }
+
+        let now = std.sys.Clock.now()
+        for fd in callers.keys() {
+            let late = if callers.get_view(fd) is .Some(c) { now > c.deadline } else { false }
+            if late {
+                let _ = callers.remove(fd)
+                hang_up(mut poll, fd)
+            }
+        }
+
+        viewer = match move viewer {
+            .None => .None,
+            .Some(v) => {
+                if ended.is_none() {
+                    ended = if v.out.is_empty() {
+                        pump(mut v, mut poll)
+                    } else if now > v.deadline {
+                        .Some("the phone stopped answering")
+                    } else {
+                        flush(mut v, mut poll)
+                    }
+                }
+                match ended {
+                    .Some(why) => {
+                        end_viewer(move v, mut poll, why)
+                        .None
+                    },
+                    .None => .Some(move v),
+                }
+            },
+        }
+    }
+}
+
+/// wayvnc's settings, or "" when they can't be read: then nobody can log in.
+priv fn read_conf(path: str) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    let why = try { return std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => kind.message(),
+        std.Malformed { .. } => "not plain text",
+    }
+    log("can't read $path: $why")
+    ""
+}
+
+/// The address to listen on: the one wayvnc uses, or this computer's Tailscale one when wayvnc
+/// also allows home Wi-Fi. Never anything but a Tailscale address.
+priv fn own_address(conf: str) -> Option<std.sys.Ipv4Addr> needs { std.sys.Net } {
+    try {
+        let set = std.sys.Ipv4Addr.parse(setting(conf, "address"))?
+        if set.bits() != 0 {
+            return if is_tailscale(set) { .Some(set) } else { .None }
+        }
+        for ip in std.sys.Net.local_addrs()? {
+            if is_tailscale(ip) { return .Some(ip) }
+        }
+        .None
+    } catch {
+        std.Malformed { .. } => .None,
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn own_port(conf: str) -> u16 {
+    let n = try { std.num.parse_u64(setting(conf, "port"))? } catch { std.Malformed { .. } => 0, std.Overflow {} => 0 }
+    if n == 0 || n >= 65535 { 0 } else { (n + 1).to_u16() }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio } {
+    let path = std.sys.Env.var("MOBILEREMOTE_CONF") ?? std.path.join(std.sys.Env.var("HOME") ?? "", ".config/mobileremote/wayvnc.conf")
+    let conf = read_conf(path)
+    if setting(conf, "password").is_empty() {
+        log("no password in $path. Run: mobileremote setup")
+        return 1
+    }
+    let port = own_port(conf)
+    let .Some(ip) = own_address(conf) else {
+        log("no Tailscale address to listen on")
+        return 1
+    }
+    if port == 0 {
+        log("no usable port in $path")
+        return 1
+    }
+    try {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(ip, port), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        log("ready on ${ip.text()}:$port")
+        provide { std.os.Libc } { serve(listener, path)? }
+    } catch {
+        std.sys.IoError { kind, .. } => log("stopped: ${kind.message()}"),
+    }
+    1
+}
