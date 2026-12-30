@@ -15,6 +15,8 @@ VERSION="0.8"
 DIR="$HOME/.config/mobileremote"
 CONF="$DIR/wayvnc.conf"
 UNIT="$HOME/.config/systemd/user/mobileremote.service"
+VIDEO_UNIT="$HOME/.config/systemd/user/mobileremote-video.service"
+VIDEO_BIN="$HOME/.local/share/mobileremote/mobileremote-video"
 LAUNCHER="$HOME/.local/share/applications/mobileremote.desktop"
 BIN="$HOME/.local/bin/mobileremote"
 PORT=5900
@@ -117,6 +119,53 @@ RestartSec=3
 WantedBy=graphical-session.target
 EOF
   systemctl --user daemon-reload
+}
+
+# Smooth video is part of Mobile Remote: its helper starts, stops and restarts together with
+# mobileremote.service. If it stops by itself (Tailscale not up yet, say), it tries again every 5 seconds.
+write_video_unit() {
+  mkdir -p "$(dirname "$VIDEO_UNIT")"
+  cat >"$VIDEO_UNIT" <<EOF
+[Unit]
+Description=Mobile Remote smooth video
+PartOf=mobileremote.service
+After=mobileremote.service
+
+[Service]
+ExecStart=$VIDEO_BIN
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=mobileremote.service
+EOF
+  systemctl --user daemon-reload
+}
+
+# Builds the video helper from this repo and adds it to Mobile Remote. Says why and returns 1 when it can't:
+# everything else works without it, and the phone then uses the picture mode.
+add_video() {
+  local src blood new
+  src="$(dirname "$(readlink -f "$0")")/video"
+  blood=$(command -v blood || echo "$HOME/.blood/bin/blood")
+  [ -f "$src/main.blood" ] || { say "No smooth video: it isn't in the download yet."; return 1; }
+  command -v gpu-screen-recorder >/dev/null || { warn "No smooth video: it needs gpu-screen-recorder."; return 1; }
+  [ -x "$blood" ] || { warn "No smooth video: building it needs Blood (https://github.com/anomalyco/blood)."; return 1; }
+  mkdir -p "$(dirname "$VIDEO_BIN")"
+  # Built next to the old one, then swapped in, so a failed build or a running helper isn't disturbed.
+  new="$VIDEO_BIN.new"
+  (cd "$src" && "$blood" build --opt 1 -o "$new") || { warn "No smooth video: building it failed; see above."; return 1; }
+  mv -f "$new" "$VIDEO_BIN"
+  write_video_unit
+  systemctl --user enable mobileremote-video.service >/dev/null 2>&1 || true
+  systemctl --user restart mobileremote-video.service || true
+  sleep 1
+  systemctl --user is-active --quiet mobileremote-video || {
+    journalctl --user -u mobileremote-video -n 20 --no-pager
+    warn "The video helper didn't start; see the log above."
+    return 1
+  }
+  say "Smooth video is on. It starts and stops together with Mobile Remote."
 }
 
 fingerprint() { openssl x509 -noout -fingerprint -sha256 -in "$DIR/cert.pem" | cut -d= -f2; }
@@ -238,6 +287,9 @@ info() {
   else
     say "Status: ${bold}stopped${off}  (start it with: mobileremote start)"
   fi
+  if [ -f "$VIDEO_UNIT" ]; then
+    say "Smooth video: ${bold}$(systemctl --user is-active --quiet mobileremote-video && echo running || echo stopped)${off}"
+  fi
 }
 
 setup() {
@@ -268,6 +320,7 @@ setup() {
     journalctl --user -u mobileremote -n 20 --no-pager
     die "wayvnc didn't start; see the log above."
   }
+  add_video || true
 
   # Put the command on PATH (unless this already is that copy).
   mkdir -p "$(dirname "$BIN")"
@@ -290,8 +343,10 @@ setup() {
 
 uninstall() {
   ask "Remove Mobile Remote from this computer?" || exit 0
+  systemctl --user disable --now mobileremote-video.service >/dev/null 2>&1 || true
   systemctl --user disable --now mobileremote.service >/dev/null 2>&1 || true
-  rm -f "$UNIT" "$LAUNCHER"
+  rm -f "$UNIT" "$LAUNCHER" "$VIDEO_UNIT" "$VIDEO_BIN"
+  rmdir "$(dirname "$VIDEO_BIN")" 2>/dev/null || true
   systemctl --user daemon-reload
   rm -rf "$DIR"
   say "Removed the service, the launcher entry and the settings (password and certificate)."
@@ -311,7 +366,8 @@ case "${1:-info}" in
   stop) systemctl --user stop mobileremote && say "Stopped. Nobody can connect until you start it again." ;;
   restart) systemctl --user restart mobileremote && say "Restarted." ;;
   status) systemctl --user status mobileremote --no-pager ;;
-  logs) journalctl --user -u mobileremote -n 50 --no-pager ;;
+  logs) journalctl --user -u mobileremote -u mobileremote-video -n 50 --no-pager ;;
+  add-video) add_video ;;  # what setup does for video, on its own
   password)
     [ -f "$CONF" ] || die "Not set up yet. Run: mobileremote setup"
     write_conf "$(conf address)" "$(conf username)" "$(new_password)"
