@@ -119,6 +119,8 @@ fun RemoteScreen(
             .imePadding()
     ) {
         Box(Modifier.weight(1f).fillMaxWidth()) {
+            // (ScreenCheck draws on the computer, where Android's video surfaces don't exist.)
+            if (!session.isPreview) AndroidView(factory = { VideoView(it, session, remote) }, modifier = Modifier.fillMaxSize())
             AndroidView(factory = { remote }, modifier = Modifier.fillMaxSize())
 
             // Scroll bar on the right edge: drag it to scroll the PC.
@@ -262,6 +264,13 @@ private fun MoreMenu(session: Session, store: PcStore, context: android.content.
                     onClick = { session.quality = q; store.quality = q; open = false },
                 )
             }
+            DropdownMenuItem(
+                text = {
+                    Text(if (session.videoWanted) "Smooth video: on" else "Smooth video: off",
+                        color = if (session.videoWanted) C.accent else C.text)
+                },
+                onClick = { session.chooseVideo(!session.videoWanted); open = false },
+            )
             DropdownMenuItem(
                 leadingIcon = { Icon(Icons.Rounded.ContentPaste, null, tint = C.dim) },
                 text = { Text("Send phone clipboard to PC", color = C.text) },

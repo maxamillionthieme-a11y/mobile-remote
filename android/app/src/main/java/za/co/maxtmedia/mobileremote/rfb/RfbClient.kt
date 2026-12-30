@@ -62,6 +62,14 @@ class RfbClient(
     /** 0 = smallest/blurriest, 9 = best. */
     @Volatile var jpegQuality = 6
 
+    /** True while the picture comes from somewhere else (video): stop asking for updates. */
+    @Volatile var paused = false
+        set(v) {
+            val resume = field && !v
+            field = v
+            if (resume) requestUpdate(incremental = false)
+        }
+
     private var socket: Socket? = null
     private lateinit var input: DataInputStream
     private lateinit var output: DataOutputStream
@@ -250,7 +258,7 @@ class RfbClient(
         }
         log?.invoke("update: $rects rects, ${(System.nanoTime() - t0) / 1_000_000} ms, decoding ${decodeNs / 1_000_000} ms, in=${bytesIn / 1024} KB")
         // Ask for the next one straight away so the picture keeps flowing.
-        requestUpdate(incremental = !resized)
+        if (!paused) requestUpdate(incremental = !resized)
         if (maxX > minX && maxY > minY) listener.onFrame(minX, minY, maxX - minX, maxY - minY)
     }
 
@@ -301,8 +309,10 @@ class RfbClient(
         send(b.toByteArray())
     }
 
-    fun requestUpdate(incremental: Boolean) {
-        val w = framebuffer.width; val h = framebuffer.height
+    /** While [paused]: ask for a single pixel, so the server still tells us when the screen changes size. */
+    fun checkSize() = requestUpdate(incremental = false, w = 1, h = 1)
+
+    fun requestUpdate(incremental: Boolean, w: Int = framebuffer.width, h: Int = framebuffer.height) {
         send(byteArrayOf(
             3, if (incremental) 1 else 0,
             0, 0, 0, 0,

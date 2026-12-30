@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -12,6 +13,9 @@ import za.co.maxtmedia.mobileremote.rfb.Framebuffer
 import za.co.maxtmedia.mobileremote.rfb.JpegDecoder
 import za.co.maxtmedia.mobileremote.rfb.Keysyms
 import za.co.maxtmedia.mobileremote.rfb.RfbClient
+import za.co.maxtmedia.mobileremote.video.VideoClient
+import za.co.maxtmedia.mobileremote.video.VideoDecoder
+import android.view.Surface
 import java.io.IOException
 import java.net.ConnectException
 import java.net.NoRouteToHostException
@@ -46,13 +50,24 @@ class Session(pcIn: Pc, private val store: PcStore, quality: Int) {
     var superKey by mutableStateOf(Mod.OFF)
 
     var quality = quality
-        set(v) { field = v; client?.let { it.jpegQuality = v; it.sendEncodings() } }
+        set(v) { field = v; client?.let { it.jpegQuality = v; it.sendEncodings() }; restartVideo() }
 
     /** The picture. Lock on [lock] while drawing it. */
     @Volatile var bitmap: Bitmap? = null; private set
     val lock = Any()
     var width = 0; private set
     var height = 0; private set
+
+    // ---------- video (see video/VideoClient.kt); without it, the picture above is used ----------
+
+    /** True while video is on the screen, so [bitmap] is out of date. */
+    @Volatile var videoShowing = false; private set
+    /** The user's choice. */
+    var videoWanted by mutableStateOf(store.video); private set
+    private val videoLock = Object()
+    private var surface: Surface? = null       // guarded by videoLock
+    private var videoClient: VideoClient? = null // guarded by videoLock
+    private var videoRestart = false           // guarded by videoLock
 
     /** Where the remote mouse is, in desktop pixels. */
     var pointerX = 0f; private set
@@ -68,6 +83,8 @@ class Session(pcIn: Pc, private val store: PcStore, quality: Int) {
     private val main = Handler(Looper.getMainLooper())
     private var frames = 0
     private var lastBytes = 0L
+    @Volatile private var videoBytes = 0L
+    private var ticks = 0
 
     // wayvnc sends a full screen as ~900 small JPEG tiles; reuse one bitmap for them instead of making ~900.
     private val jpegOpts = BitmapFactory.Options().apply { inMutable = true; inPreferredConfig = Bitmap.Config.ARGB_8888 }
@@ -96,6 +113,7 @@ class Session(pcIn: Pc, private val store: PcStore, quality: Int) {
         main.removeCallbacks(statsTick)
         client?.close()
         thread?.interrupt()
+        restartVideo()
     }
 
     /** The user said yes to this computer's certificate. */
@@ -107,8 +125,11 @@ class Session(pcIn: Pc, private val store: PcStore, quality: Int) {
         start()
     }
 
+    internal var isPreview = false; private set
+
     /** For ScreenCheck: show a still picture instead of a live connection. */
     internal fun preview(picture: Bitmap?, status: Status) {
+        isPreview = true
         synchronized(lock) {
             bitmap = picture
             width = picture?.width ?: 0
@@ -137,6 +158,7 @@ class Session(pcIn: Pc, private val store: PcStore, quality: Int) {
                 post { status = Status.Connected }
                 everConnected = true
                 wait = 1000L
+                Thread({ runVideo(c) }, "video").apply { isDaemon = true; start() }
                 c.runLoop()
                 if (!stopped) post { status = Status.Reconnecting("Connection closed") }
             } catch (e: RfbClient.UntrustedCertificate) {
@@ -158,9 +180,101 @@ class Session(pcIn: Pc, private val store: PcStore, quality: Int) {
                 post { status = if (everConnected) Status.Reconnecting(why) else Status.Reconnecting("$why. Trying again…") }
             } finally {
                 c.close()
+                if (client === c) client = null
+                restartVideo() // ends the video thread that belongs to this connection
             }
             try { Thread.sleep(wait) } catch (_: InterruptedException) { return }
             wait = minOf(wait * 2, 8000L)
+        }
+    }
+
+    fun chooseVideo(on: Boolean) {
+        videoWanted = on
+        store.video = on
+        restartVideo()
+    }
+
+    /** The place to draw video, or null when it goes away. */
+    fun setVideoSurface(s: Surface?) {
+        synchronized(videoLock) { surface = s }
+        restartVideo()
+    }
+
+    /** Ends the current video, if any; [runVideo] then starts again with the settings as they are now. */
+    private fun restartVideo() = synchronized(videoLock) {
+        videoRestart = true
+        videoClient?.close()
+        videoLock.notifyAll()
+    }
+
+    /**
+     * Plays video for as long as [c] is connected. Whenever there is no video (the computer has no helper,
+     * the phone can't play it, the network dropped it), the picture mode carries on by itself.
+     */
+    private fun runVideo(c: RfbClient) {
+        var failures = 0
+        while (true) {
+            val target: Surface
+            synchronized(videoLock) {
+                while (!stopped && client === c && (surface == null || !videoWanted)) videoLock.wait()
+                if (stopped || client !== c) return
+                target = surface!!
+                videoRestart = false
+            }
+            if (pc.password.isEmpty()) return
+            val started = System.currentTimeMillis()
+            try {
+                playVideo(c, target)
+            } catch (e: Exception) {
+                Log.i("MobileRemote", "No video: ${e.message}")
+                // No helper on that computer, or it said no: picture mode until the next connection.
+                val giveUp = e is VideoClient.Refused || e is ConnectException || e is SocketTimeoutException && !videoShowing
+                if (giveUp && !synchronized(videoLock) { videoRestart }) {
+                    synchronized(videoLock) { while (!stopped && client === c && !videoRestart) videoLock.wait() }
+                }
+            } finally {
+                videoShowing = false
+                if (client === c) c.paused = false
+                post { onUpdate?.invoke() }
+            }
+            synchronized(videoLock) {
+                if (videoRestart) failures = 0
+                else {
+                    failures = if (System.currentTimeMillis() - started > 20_000) 1 else failures + 1
+                    videoLock.wait(minOf(1000L shl minOf(failures, 5), 30_000L))
+                }
+            }
+        }
+    }
+
+    private fun playVideo(c: RfbClient, target: Surface) {
+        val (kbps, fps) = when {
+            quality <= 2 -> 3_000 to 30
+            quality <= 6 -> 10_000 to 60
+            else -> 25_000 to 60
+        }
+        val (w, h, f) = VideoDecoder.best(width, height, fps) ?: throw VideoClient.Refused("this phone can't play it")
+        val decoder = VideoDecoder(target, w, h) {
+            frames++
+            if (!videoShowing) {
+                videoShowing = true
+                c.paused = true
+                post { onUpdate?.invoke() }
+            }
+        }
+        val v = VideoClient(pc.host, pc.port + 1, pc.password, VideoClient.Want(f, kbps, w, h), decoder)
+        synchronized(videoLock) {
+            if (videoRestart) return
+            videoClient = v
+        }
+        try {
+            v.connect()
+            v.run()
+        } finally {
+            videoBytes += v.bytesIn
+            synchronized(videoLock) { videoClient = null }
+            v.close()
+            decoder.close()
         }
     }
 
@@ -194,6 +308,7 @@ class Session(pcIn: Pc, private val store: PcStore, quality: Int) {
                     bmp.setPixels(fb.pixels, y * fb.width + x, fb.width, x, y, w, h)
                 }
             }
+            if (videoShowing) return
             frames++
             main.post { onUpdate?.invoke() }
         }
@@ -204,7 +319,8 @@ class Session(pcIn: Pc, private val store: PcStore, quality: Int) {
     private val statsTick = object : Runnable {
         override fun run() {
             fps = frames; frames = 0
-            val b = client?.bytesIn ?: 0L
+            val b = (client?.bytesIn ?: 0L) + videoBytes + (synchronized(videoLock) { videoClient }?.bytesIn ?: 0L)
+            if (videoShowing && ++ticks % 3 == 0) client?.checkSize()
             kbps = (((b - lastBytes).coerceAtLeast(0)) / 1024).toInt()
             lastBytes = b
             main.postDelayed(this, 1000)

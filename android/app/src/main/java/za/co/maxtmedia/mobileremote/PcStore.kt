@@ -64,6 +64,11 @@ class PcStore(context: Context) {
         get() = prefs.getString("mode", "TOUCHPAD")!!
         set(v) = prefs.edit().putString("mode", v).apply()
 
+    /** Use video when the computer offers it. Off = always the picture mode. */
+    var video: Boolean
+        get() = prefs.getBoolean("video", true)
+        set(v) = prefs.edit().putBoolean("video", v).apply()
+
     var quality: Int
         get() = prefs.getInt("quality", 6)
         set(v) = prefs.edit().putInt("quality", v).apply()

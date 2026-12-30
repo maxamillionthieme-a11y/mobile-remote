@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.text.InputType
 import android.view.HapticFeedbackConstants
@@ -44,6 +45,16 @@ class RemoteView(context: Context, private val session: Session) : View(context)
     private var offY = 0f
     private var fitted = true
 
+    /** Told whenever the picture moves or changes size, so the video underneath can follow. */
+    var onPlaced: (() -> Unit)? = null
+
+    /** Fills [m] with where the desktop goes, for a view of our size whose content is stretched to fill it. */
+    fun placement(m: Matrix) {
+        if (width == 0 || height == 0 || session.width == 0) return
+        m.setScale(session.width * scale / width, session.height * scale / height)
+        m.postTranslate(offX, offY)
+    }
+
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val cursorPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE; strokeWidth = 3f; color = 0xFFE8590C.toInt()
@@ -55,7 +66,6 @@ class RemoteView(context: Context, private val session: Session) : View(context)
         isFocusable = true
         isFocusableInTouchMode = true
         keepScreenOn = true
-        setBackgroundColor(Color.BLACK)
         session.onUpdate = {
             if (fitted) fit() else clamp()
             invalidate()
@@ -70,6 +80,17 @@ class RemoteView(context: Context, private val session: Session) : View(context)
     }
 
     override fun onDraw(canvas: Canvas) {
+        // While video is playing, the VideoView underneath shows the desktop: leave it uncovered.
+        if (!session.videoShowing) drawPicture(canvas)
+        // A ring around the pointer in touchpad mode, so it's easy to find on a small screen.
+        if (mode == MouseMode.TOUCHPAD) {
+            val (sx, sy) = toScreen(session.pointerX, session.pointerY)
+            canvas.drawCircle(sx, sy, 14f * density, cursorPaint)
+        }
+    }
+
+    private fun drawPicture(canvas: Canvas) {
+        canvas.drawColor(Color.BLACK)
         synchronized(session.lock) {
             val bmp = session.bitmap ?: return
             canvas.save()
@@ -77,11 +98,6 @@ class RemoteView(context: Context, private val session: Session) : View(context)
             canvas.scale(scale, scale)
             canvas.drawBitmap(bmp, 0f, 0f, paint)
             canvas.restore()
-        }
-        // A ring around the pointer in touchpad mode, so it's easy to find on a small screen.
-        if (mode == MouseMode.TOUCHPAD) {
-            val (sx, sy) = toScreen(session.pointerX, session.pointerY)
-            canvas.drawCircle(sx, sy, 14f * density, cursorPaint)
         }
     }
 
@@ -118,6 +134,11 @@ class RemoteView(context: Context, private val session: Session) : View(context)
 
     /** Keeps the picture on screen, centred when it is smaller than the view. */
     private fun clamp() {
+        place()
+        onPlaced?.invoke()
+    }
+
+    private fun place() {
         val cw = session.width * scale; val ch = session.height * scale
         offX = if (cw <= width) (width - cw) / 2 else offX.coerceIn(width - cw, 0f)
         offY = if (ch <= height) (height - ch) / 2 else offY.coerceIn(height - ch, 0f)
