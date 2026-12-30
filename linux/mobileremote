@@ -11,9 +11,9 @@
 #   mobileremote uninstall  remove Mobile Remote from this computer
 set -euo pipefail
 
-VERSION="0.8"
+VERSION="0.9"
 # The ready-built video helper that belongs to this version. release.sh fills in the checksum.
-VIDEO_SHA256=""
+VIDEO_SHA256="fb4fb1ec8fab4e6eac7bb153f543d125a8b04c427ecfa432b3d7ac69719cca01"
 VIDEO_URL="${MOBILEREMOTE_VIDEO_URL:-https://maxt-apps.vercel.app/mobile-remote/mobileremote-video}"
 DIR="$HOME/.config/mobileremote"
 CONF="$DIR/wayvnc.conf"
