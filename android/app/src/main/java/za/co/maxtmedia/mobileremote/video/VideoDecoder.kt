@@ -91,12 +91,12 @@ class VideoDecoder(
     companion object {
         private const val MIME = MediaFormat.MIMETYPE_VIDEO_AVC
 
-        /** The biggest picture and highest frame rate this phone can play for a desktop of this size, or null. */
-        fun best(width: Int, height: Int, fps: Int): Triple<Int, Int, Int>? {
+        /** The biggest picture (up to [most] of the desktop's size) and highest frame rate this phone can play, or null. */
+        fun best(width: Int, height: Int, fps: Int, most: Double = 1.0): Triple<Int, Int, Int>? {
             val video = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
                 .filter { !it.isEncoder && it.isHardwareAccelerated && MIME in it.supportedTypes.map(String::lowercase) }
                 .mapNotNull { it.getCapabilitiesForType(MIME).videoCapabilities }
-            for (share in listOf(1.0, 0.75, 0.5)) {
+            for (share in listOf(1.0, 0.75, 0.5).filter { it <= most }) {
                 val w = (width * share).toInt() and 1.inv(); val h = (height * share).toInt() and 1.inv()
                 for (f in listOf(fps, 30)) {
                     if (video.any { runCatching { it.areSizeAndRateSupported(w, h, f.toDouble()) }.getOrDefault(false) }) {

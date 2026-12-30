@@ -13,6 +13,7 @@ import za.co.maxtmedia.mobileremote.rfb.Framebuffer
 import za.co.maxtmedia.mobileremote.rfb.JpegDecoder
 import za.co.maxtmedia.mobileremote.rfb.Keysyms
 import za.co.maxtmedia.mobileremote.rfb.RfbClient
+import za.co.maxtmedia.mobileremote.video.AutoQuality
 import za.co.maxtmedia.mobileremote.video.VideoClient
 import za.co.maxtmedia.mobileremote.video.VideoDecoder
 import android.view.Surface
@@ -50,7 +51,8 @@ class Session(pcIn: Pc, private val store: PcStore, quality: Int) {
     var superKey by mutableStateOf(Mod.OFF)
 
     var quality = quality
-        set(v) { field = v; client?.let { it.jpegQuality = v; it.sendEncodings() }; restartVideo() }
+        set(v) { field = v; client?.let { it.jpegQuality = jpegQuality; it.sendEncodings() }; restartVideo() }
+    private val jpegQuality get() = if (quality == AUTO) 6 else quality
 
     /** The picture. Lock on [lock] while drawing it. */
     @Volatile var bitmap: Bitmap? = null; private set
@@ -151,7 +153,7 @@ class Session(pcIn: Pc, private val store: PcStore, quality: Int) {
         var everConnected = false
         while (!stopped) {
             val c = RfbClient(pc.host, pc.port, pc.username, pc.password, pc.fingerprint, jpeg, listener)
-            c.jpegQuality = quality
+            c.jpegQuality = jpegQuality
             client = c
             try {
                 c.connect()
@@ -213,9 +215,18 @@ class Session(pcIn: Pc, private val store: PcStore, quality: Int) {
      */
     private fun runVideo(c: RfbClient) {
         var failures = 0
+        val auto = AutoQuality()
+        fun pictureMode() {
+            videoShowing = false
+            if (client === c) c.paused = false
+            post { onUpdate?.invoke() }
+        }
+        var again = false // Auto wants another level: keep the last picture up and carry straight on
         while (true) {
             val target: Surface
             synchronized(videoLock) {
+                // Things may have changed since `again` was decided.
+                if (again && (stopped || client !== c || surface == null || !videoWanted)) { again = false; pictureMode() }
                 while (!stopped && client === c && (surface == null || !videoWanted)) videoLock.wait()
                 if (stopped || client !== c) return
                 target = surface!!
@@ -223,8 +234,9 @@ class Session(pcIn: Pc, private val store: PcStore, quality: Int) {
             }
             if (pc.password.isEmpty()) return
             val started = System.currentTimeMillis()
+            again = false
             try {
-                playVideo(c, target)
+                again = playVideo(c, target, if (quality == AUTO) auto else null)
             } catch (e: Exception) {
                 Log.i("MobileRemote", "No video: ${e.message}")
                 // No helper on that computer, or it said no: picture mode until the next connection.
@@ -233,10 +245,9 @@ class Session(pcIn: Pc, private val store: PcStore, quality: Int) {
                     synchronized(videoLock) { while (!stopped && client === c && !videoRestart) videoLock.wait() }
                 }
             } finally {
-                videoShowing = false
-                if (client === c) c.paused = false
-                post { onUpdate?.invoke() }
+                if (!again) pictureMode()
             }
+            if (again) { failures = 0; continue }
             synchronized(videoLock) {
                 if (videoRestart) failures = 0
                 else {
@@ -247,13 +258,16 @@ class Session(pcIn: Pc, private val store: PcStore, quality: Int) {
         }
     }
 
-    private fun playVideo(c: RfbClient, target: Surface) {
+    /** Plays until the video ends. True when [auto] wants it started again at another level. */
+    private fun playVideo(c: RfbClient, target: Surface, auto: AutoQuality?): Boolean {
+        val level = auto?.level
         val (kbps, fps) = when {
+            level != null -> level.kbps to level.fps
             quality <= 2 -> 3_000 to 30
             quality <= 6 -> 10_000 to 60
             else -> 25_000 to 60
         }
-        val (w, h, f) = VideoDecoder.best(width, height, fps) ?: throw VideoClient.Refused("this phone can't play it")
+        val (w, h, f) = VideoDecoder.best(width, height, fps, level?.size ?: 1.0) ?: throw VideoClient.Refused("this phone can't play it")
         val decoder = VideoDecoder(target, w, h) {
             frames++
             if (!videoShowing) {
@@ -262,20 +276,37 @@ class Session(pcIn: Pc, private val store: PcStore, quality: Int) {
                 post { onUpdate?.invoke() }
             }
         }
-        val v = VideoClient(pc.host, pc.port + 1, pc.password, VideoClient.Want(f, kbps, w, h), decoder)
+        var again = false
+        lateinit var v: VideoClient
+        val watched = if (auto == null) decoder else object : VideoClient.Listener by decoder {
+            override fun onFrame(data: ByteArray, key: Boolean, timeUs: Long) {
+                if (again) return
+                if (auto.onFrame(System.nanoTime() / 1_000_000, timeUs / 1000, data.size)) {
+                    again = true
+                    Log.i("MobileRemote", "Video: now asking for ${auto.level}")
+                    v.close()
+                } else decoder.onFrame(data, key, timeUs)
+            }
+        }
+        v = VideoClient(pc.host, pc.port + 1, pc.password, VideoClient.Want(f, kbps, w, h), watched)
         synchronized(videoLock) {
-            if (videoRestart) return
+            if (videoRestart) return false
             videoClient = v
         }
         try {
+            auto?.started(f)
             v.connect()
             v.run()
+        } catch (e: IOException) {
+            if (!synchronized(videoLock) { videoRestart }) auto?.lost(System.nanoTime() / 1_000_000)
+            throw e
         } finally {
             videoBytes += v.bytesIn
             synchronized(videoLock) { videoClient = null }
             v.close()
             decoder.close()
         }
+        return again && !synchronized(videoLock) { videoRestart }
     }
 
     private fun explain(e: Exception): String = when (e) {
@@ -397,6 +428,9 @@ class Session(pcIn: Pc, private val store: PcStore, quality: Int) {
     }
 
     companion object {
+        /** A [quality] that follows the connection (see [AutoQuality]). The others are 1 to 9. */
+        const val AUTO = 0
+
         /** Super+Ctrl+Alt+Shift+Power: `mobileremote setup` binds this to shutdown in Hyprland/Sway. */
         val SHUTDOWN_COMBO = listOf(Keysyms.SUPER, Keysyms.CTRL, Keysyms.ALT, Keysyms.SHIFT)
 

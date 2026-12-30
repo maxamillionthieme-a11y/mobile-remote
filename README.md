@@ -51,6 +51,10 @@ The app checks for updates when it opens and installs them in one tap.
 The keyboard button types with the phone's keyboard. The ⋮ menu has picture quality, clipboard both ways, and
 **Shut down PC**.
 
+With smooth video, the picture setting **Auto** follows your connection: sharper when it's strong, lighter when it's
+weak, so it keeps moving. On a strong connection it uses a lot of data (up to about 190 MB a minute); **Fast** never
+goes above about 25 MB a minute.
+
 ## Commands on the PC
 
 ```

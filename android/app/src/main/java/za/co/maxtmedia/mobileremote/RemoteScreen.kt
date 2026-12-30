@@ -258,7 +258,7 @@ private fun MoreMenu(session: Session, store: PcStore, context: android.content.
         BarButton(Icons.Rounded.MoreVert, "More") { open = true }
         DropdownMenu(expanded = open, onDismissRequest = { open = false }, containerColor = C.surface) {
             Text("Picture", color = C.dim, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
-            listOf(2 to "Fast (mobile data)", 6 to "Balanced", 9 to "Sharp (home Wi-Fi)").forEach { (q, name) ->
+            listOf(Session.AUTO to "Auto (fits your connection)", 2 to "Fast (mobile data)", 6 to "Balanced", 9 to "Sharp (home Wi-Fi)").forEach { (q, name) ->
                 DropdownMenuItem(
                     text = { Text(name, color = if (session.quality == q) C.accent else C.text) },
                     onClick = { session.quality = q; store.quality = q; open = false },
