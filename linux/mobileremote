@@ -12,6 +12,9 @@
 set -euo pipefail
 
 VERSION="0.8"
+# The ready-built video helper that belongs to this version. release.sh fills in the checksum.
+VIDEO_SHA256=""
+VIDEO_URL="${MOBILEREMOTE_VIDEO_URL:-https://maxt-apps.vercel.app/mobile-remote/mobileremote-video}"
 DIR="$HOME/.config/mobileremote"
 CONF="$DIR/wayvnc.conf"
 UNIT="$HOME/.config/systemd/user/mobileremote.service"
@@ -142,19 +145,56 @@ EOF
   systemctl --user daemon-reload
 }
 
-# Builds the video helper from this repo and adds it to Mobile Remote. Says why and returns 1 when it can't:
-# everything else works without it, and the phone then uses the picture mode.
+# Smooth video records the screen with gpu-screen-recorder. Arch has it as a normal package; elsewhere people
+# have to get it themselves, so only say where.
+need_recorder() {
+  command -v gpu-screen-recorder >/dev/null && return
+  if command -v pacman >/dev/null && pacman -Si gpu-screen-recorder >/dev/null 2>&1; then
+    say "Smooth video on the phone needs: ${bold}gpu-screen-recorder${off}"
+    if ask "Install it now with 'sudo pacman -S --needed gpu-screen-recorder'?"; then
+      sudo pacman -S --needed gpu-screen-recorder && return
+    fi
+  fi
+  warn "No smooth video: it needs gpu-screen-recorder (https://git.dec05eba.com/gpu-screen-recorder)."
+  say  "Everything else works without it. Once it's installed, run: mobileremote add-video"
+  return 1
+}
+
+# Fetches the ready-built helper to $1. Only the exact file this version was released with is accepted.
+download_video() {
+  [ -n "$VIDEO_SHA256" ] || { say "No smooth video: it isn't in the download yet."; return 1; }
+  [ "$(uname -m)" = x86_64 ] || { say "No smooth video: the ready-built helper is for 64-bit Intel and AMD only."; return 1; }
+  curl -fsSL "$VIDEO_URL" -o "$1" || { warn "No smooth video: downloading it failed. Try again with: mobileremote add-video"; return 1; }
+  echo "$VIDEO_SHA256  $1" | sha256sum --check --status || {
+    warn "No smooth video: the download doesn't belong to Mobile Remote $VERSION. Update Mobile Remote, then try again."
+    return 1
+  }
+  chmod 755 "$1"
+}
+
+# Adds the video helper to Mobile Remote: built here from a copy of the repo when Blood is installed, otherwise
+# downloaded. Says why and returns 1 when it can't: everything else works without it, and the phone then uses
+# the picture mode.
 add_video() {
-  local src blood new
+  local src blood new hello
   src="$(dirname "$(readlink -f "$0")")/video"
   blood=$(command -v blood || echo "$HOME/.blood/bin/blood")
-  [ -f "$src/main.blood" ] || { say "No smooth video: it isn't in the download yet."; return 1; }
-  command -v gpu-screen-recorder >/dev/null || { warn "No smooth video: it needs gpu-screen-recorder."; return 1; }
-  [ -x "$blood" ] || { warn "No smooth video: building it needs Blood (https://github.com/anomalyco/blood)."; return 1; }
+  need_recorder || return 1
   mkdir -p "$(dirname "$VIDEO_BIN")"
-  # Built next to the old one, then swapped in, so a failed build or a running helper isn't disturbed.
+  # Made next to the old one, then swapped in, so a failure or a running helper isn't disturbed.
   new="$VIDEO_BIN.new"
-  (cd "$src" && "$blood" build --opt 1 -o "$new") || { warn "No smooth video: building it failed; see above."; return 1; }
+  if [ -f "$src/main.blood" ] && [ -x "$blood" ]; then
+    (cd "$src" && "$blood" build --opt 1 -o "$new") || { warn "No smooth video: building it failed; see above."; return 1; }
+  else
+    download_video "$new" || { rm -f "$new"; return 1; }
+  fi
+  # Without settings the helper only says so and stops: a safe way to see that it runs on this computer at all.
+  hello=$(MOBILEREMOTE_CONF=/dev/null "$new" 2>&1 || true)
+  [[ "$hello" == *"no password"* ]] || {
+    rm -f "$new"
+    warn "No smooth video: the helper doesn't run on this computer (${hello##*: })."
+    return 1
+  }
   mv -f "$new" "$VIDEO_BIN"
   write_video_unit
   systemctl --user enable mobileremote-video.service >/dev/null 2>&1 || true

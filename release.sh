@@ -4,9 +4,9 @@
 #   1. Bump versionCode / versionName in android/app/build.gradle.kts.
 #   2. ./release.sh "First change" "Second change"      (one line per change: the app's update banner lists them)
 #
-# It builds the signed APK, copies it and the Linux scripts to the download site (maxt-apps.vercel.app),
-# writes the site's version.json (installed apps check it for updates), commits and pushes the site
-# (Vercel redeploys), then tags this repo and makes a GitHub release with the APK.
+# It builds the signed APK and the PC's video helper, copies them and the Linux scripts to the download
+# site (maxt-apps.vercel.app), writes the site's version.json (installed apps check it for updates), commits and
+# pushes the site (Vercel redeploys), then tags this repo and makes a GitHub release with the APK.
 #
 #   --no-push   do everything locally, push and publish nothing
 set -euo pipefail
@@ -31,6 +31,8 @@ BASE_URL="https://maxt-apps.vercel.app/mobile-remote"
 OUT="$SITE/site/mobile-remote"
 
 [ -f "$MOBILEREMOTE_KEYSTORE" ] || { echo "No signing key at $MOBILEREMOTE_KEYSTORE" >&2; exit 1; }
+BLOOD=$(command -v blood || echo "$HOME/.blood/bin/blood")
+[ -x "$BLOOD" ] || { echo "Blood is needed to build the video helper: https://github.com/anomalyco/blood" >&2; exit 1; }
 [ -d "$SITE/.git" ] || { echo "Download site repo not found at $SITE" >&2; exit 1; }
 
 gradle_file=android/app/build.gradle.kts
@@ -50,7 +52,15 @@ signer=$("$SDK"/build-tools/35.0.0/apksigner verify --print-certs "$APK" | grep 
 case "$signer" in *"Android Debug"*) echo "APK is debug-signed; stopping." >&2; exit 1 ;; esac
 echo "Signed: ${signer#*: }"
 
+# The PC's video helper. "generic" makes it run on any 64-bit Intel or AMD processor (Blood's default needs AVX2).
+# The PC script only accepts the file with this checksum.
+VIDEO="$PWD/linux/video/build/mobileremote-video"
+mkdir -p "$(dirname "$VIDEO")"
+(cd linux/video && "$BLOOD" test && BLOOD_CPU=generic "$BLOOD" build --opt 1 -o "$VIDEO")
+sed -i "s/^VIDEO_SHA256=\".*\"/VIDEO_SHA256=\"$(sha256sum "$VIDEO" | cut -d' ' -f1)\"/" linux/mobileremote
+
 mkdir -p "$OUT"
+install -m 755 "$VIDEO" "$OUT/mobileremote-video"
 cp "$APK" "$OUT/MobileRemote.apk"
 install -m 755 linux/mobileremote "$OUT/mobileremote"
 install -m 755 linux/install.sh "$OUT/install.sh"
